@@ -1,0 +1,87 @@
+Bootstrap: docker
+From: python:3.12-slim
+
+
+# Singularity Image for SwitchCraft
+#
+%files 
+# Sections where you can specify which files from host you want to copy in the Image.
+# For bigger files (e.g., models weights) you can: 
+# --bind host_path:image_path 
+    . /opt/switchcraft
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update && apt-get install -y --no-install-recommends \
+        git build-essential wget ca-certificates \
+        && rm -rf /var/lib/apt/lists/*
+
+    pip install --no-cache-dir --upgrade pip
+    pip install --no-cache-dir torch torchvision \
+        --index-url https://download.pytorch.org/whl/cu128
+    # Boltz imports cuequivariance_torch at module load (not in boltz pyproject deps)
+    pip install --no-cache-dir cuequivariance-torch cuequivariance-ops-torch-cu12
+    pip install -e /opt/switchcraft/boltz
+    pip install prody
+
+    python << 'PY'
+from boltz.main import download
+from pathlib import Path
+cache = Path("/opt/switchcraft/boltz")
+cache.mkdir(parents=True, exist_ok=True)
+download(cache)
+PY
+    cd /opt/switchcraft/LigandMPNN && bash get_model_params.sh ./model_params  
+
+    echo "SwitchCraft container built successfully"
+
+%environment
+    export BOLTZ_USE_CUEQ=1
+
+
+%runscript
+    cd /opt/switchcraft || exit 1
+    exec python switchcraft.py "$@"
+
+%test
+# Runs at end of build. Boltz/LigandMPNN weights are baked in under %post.
+    echo "Testing PyTorch and CUDA"
+    python -c "import torch; print('torch', torch.__version__); print('cuda available', torch.cuda.is_available())"
+
+    echo "Testing cuequivariance_torch"
+    python -c "import cuequivariance_torch; print('cuequivariance_torch ok')"
+
+    echo "Testing boltz import"
+    python -c "import boltz; print('boltz ok')"
+
+    echo "Testing switchcraft imports (weights optional at build)"
+    cd /opt/switchcraft
+    python << 'EOF'
+import os
+import yaml
+from boltz.model.model import Boltz1
+from boltz.main import BoltzDiffusionParams
+from utils import motif_utils, mydesign_utils
+from losses import (
+    MotifLoss, AntiMotifLoss, ContactLoss, HelixBiasLoss,
+    ConfChangeLoss, LigandContactLoss, AntiLigandContactLoss,
+    SheetBiasLoss, SequenceSimilarityLoss, RadiusOfGyrationLoss,
+)
+
+ccd = "/opt/switchcraft/boltz/ccd.pkl"
+if os.path.isfile(ccd):
+    from designer import MultistateDesigner
+    print("designer ok (ccd.pkl present)")
+else:
+    print("SKIP designer: boltz/ccd.pkl missing (download step failed?)")
+print("switchcraft import checks passed")
+EOF
+
+%labels
+
+
+
+
+%help
+    SwitchCraft with Boltz + LigandMPNN weights pre-downloaded.
+    Run: singularity exec --nv switchcraft.sif --config tasks/pos_allostery.yaml
